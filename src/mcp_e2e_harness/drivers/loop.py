@@ -46,7 +46,7 @@ from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import __version__
+from .. import __version__, description_delivery
 from ..api_capture import ApiSurfaceRecorder, loop_digest
 from ..loop_scaffold import LoopScaffold, get_scaffold
 from ..openrouter import (
@@ -249,6 +249,28 @@ class LoopDriver(Driver):
             "provider_pin": pin or "unpinned",
             "credential": f"{data.get('api_key_env')} by process env only; never an artifact",
         }
+
+    def relayed_surface(self, dest: Path, proxied: dict | None, served: dict | None,
+                        server_name: str) -> dict | None:
+        """What the scaffold built its requests from, read from the row's own transcript:
+        the offered definitions, and the server's instructions if the system prompt
+        holds them. The proxy's answers reached the loop, not the model."""
+        try:
+            turn = json.loads((dest / "loop-turn.json").read_text())
+            session = json.loads(Path(turn["session_path"]).read_text())
+        except FileNotFoundError:
+            return None
+        offered = {d["function"]["name"]: d["function"] for d in session.get("tool_definitions") or []}
+        if not offered:
+            return None
+        known = dict.fromkeys([*(served or {}).get("tools", {}), *(proxied or {}).get("tools", {})])
+        by_name = {name: offered.get(self.wire_tool_name(server_name, name)) for name in known}
+        system = [({}, m["content"]) for m in session["messages"]
+                  if m.get("role") == "system" and isinstance(m.get("content"), str)]
+        instructions, _ = description_delivery.locate((served or {}).get("instructions") or "", system)
+        return {"instructions": instructions,
+                "tools": {name: description_delivery.tool_strings(d.get("description"), d.get("parameters"))
+                          for name, d in by_name.items() if d is not None}}
 
     # ------------------------------------------------------ runner hooks
 

@@ -150,6 +150,17 @@ class Driver(ABC):
         can state the expected wire surface in the driver's own vocabulary."""
         return f"mcp__{server_name}__{tool_name}"
 
+    def wire_namespace(self, server_name: str) -> str | None:  # noqa: ARG002
+        """The name under which this driver announces a whole server's tools without
+        naming each one, if it ever does. None: it never does."""
+        return None
+
+    def relayed_surface(self, dest: Path, proxied: dict | None, served: dict | None,
+                        server_name: str) -> dict | None:  # noqa: ARG002
+        """The server strings the harness handed the consumer (10-harness.md,
+        "Description delivery"). For a product driver that is what the proxy relayed."""
+        return proxied
+
     # ---- family hooks: no-ops for product drivers; the loop driver fills them in.
 
     def cell_marks(self, cell: dict) -> dict:  # noqa: ARG002
