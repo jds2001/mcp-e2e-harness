@@ -66,6 +66,9 @@ class StdioMCPClient:
             "clientInfo": {"name": "mcp-e2e-harness-setup", "version": __version__},
         })
         self.server_info = result.get("result", {}).get("serverInfo")
+        # Kept for the description-delivery record only; nothing else reads it, and the
+        # loop scaffold does not pass it to the model (a change there is a new scaffold).
+        self.instructions = result.get("result", {}).get("instructions")
         self._notify("notifications/initialized")
 
     def _read_loop(self) -> None:
@@ -139,6 +142,23 @@ class StdioMCPClient:
         if "error" in response:
             raise MCPClientError(f"tools/list failed: {response['error']}")
         return response.get("result", {}).get("tools", [])
+
+    def list_all_tools(self) -> list[dict]:
+        """Every page of ``tools/list``. ``list_tools`` reads one page, and what the
+        cells offer rests on that; this is for recording what the server serves."""
+        tools: list[dict] = []
+        cursor: str | None = None
+        seen: set[str] = set()
+        while True:
+            response = self._request("tools/list", {"cursor": cursor} if cursor else None)
+            if "error" in response:
+                raise MCPClientError(f"tools/list failed: {response['error']}")
+            result = response.get("result", {})
+            tools += result.get("tools", [])
+            cursor = result.get("nextCursor")
+            if not isinstance(cursor, str) or not cursor or cursor in seen:
+                return tools
+            seen.add(cursor)
 
     def call_tool(self, name: str, arguments: dict) -> dict:
         """Call a tool; return a record in the pinned trace-record field shape."""

@@ -18,6 +18,12 @@ ever reaching the server (recorded in the proxy meta as a blocked call, not in t
 trace -- the trace is the record of what reached the server). That is what makes
 "trace scope equals tool surface" true by construction rather than by assumption.
 
+With ``--delivery-file`` it also keeps the server's description strings and
+``instructions`` as received from the server and as handed to the consumer (spec
+10-harness.md, "Description delivery"). The second is read back from the bytes about to
+be written, not assumed equal to the first. A failure there is noted in that file and
+never touches the relay.
+
 Relaying never depends on parsing: a line that fails to parse is forwarded verbatim
 and counted in the meta. Secrets in the server registration arrive as
 ``{"$secret": "VAR"}`` placeholders and are resolved here, from this process's own
@@ -42,12 +48,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+from . import description_delivery
 from .secrets import MissingSecretError, resolve_env_map
 
 
 class _State:
     def __init__(self, trace_file: Path, tools_file: Path, meta_file: Path,
-                 allow_tools: list[str] | None):
+                 allow_tools: list[str] | None, delivery_file: Path | None = None):
         self.trace_file = trace_file
         self.tools_file = tools_file
         self.meta_file = meta_file
@@ -56,6 +63,10 @@ class _State:
         self.meta_lock = threading.Lock()
         self.pending_calls: dict[object, dict] = {}   # request id -> {tool, args, started...}
         self.pending_lists: set = set()               # request ids of tools/list
+        self.pending_inits: set = set()               # request ids of initialize
+        self.delivery_file = delivery_file
+        self.delivery: dict = {"received": {"instructions": None, "tools": {}},
+                               "relayed": {"instructions": None, "tools": {}}, "errors": []}
         self.server_spawn: dict | None = None
         self.index = 0
         self.blocked: list[dict] = []
@@ -80,6 +91,30 @@ class _State:
                 "server_exit": server_exit,
                 "shutdown": shutdown,
             }, indent=2) + "\n")
+
+
+def _record_delivery(state: _State, kind: str, received: bytes, relayed: bytes) -> None:
+    """Keep this answer's server strings, before and after the proxy handled the line."""
+    if state.delivery_file is None:
+        return
+    try:
+        for side, line in (("received", received), ("relayed", relayed)):
+            result = json.loads(line).get("result")
+            if not isinstance(result, dict):
+                continue
+            strings = description_delivery.surface_strings(result.get("instructions"), result.get("tools") or [])
+            if kind == "initialize":
+                state.delivery[side]["instructions"] = strings["instructions"]
+            else:
+                state.delivery[side]["tools"].update(strings["tools"])
+    except Exception as exc:
+        state.delivery["errors"].append(description_delivery.error_record(exc))
+    try:
+        temporary = state.delivery_file.with_name(state.delivery_file.name + ".tmp")
+        temporary.write_text(json.dumps(state.delivery))
+        temporary.replace(state.delivery_file)
+    except OSError as exc:
+        sys.stderr.write(f"mcp_e2e_harness.proxy: delivery record not written: {type(exc).__name__}\n")
 
 
 def _now_iso() -> str:
@@ -146,6 +181,9 @@ def _pump_driver_to_server(state: _State, driver_in, server_in, driver_out, out_
                 elif method == "tools/list":
                     with state.lock:
                         state.pending_lists.add(msg["id"])
+                elif method == "initialize":
+                    with state.lock:
+                        state.pending_inits.add(msg["id"])
             if forward:
                 server_in.write(line + b"\n")
                 server_in.flush()
@@ -174,11 +212,14 @@ def _pump_server_to_driver(state: _State, server_out, driver_out, out_lock) -> N
                     pending = state.pending_calls.pop(msg_id, None)
                     is_list = msg_id in state.pending_lists
                     state.pending_lists.discard(msg_id)
+                    is_init = msg_id in state.pending_inits
+                    state.pending_inits.discard(msg_id)
                 if pending is not None:
                     body = msg.get("result", msg.get("error"))
                     is_error = ("error" in msg) or (
                         isinstance(msg.get("result"), dict) and msg["result"].get("isError") is True)
                     _record_trace(state, pending, body, is_error)
+                received = line
                 if is_list and isinstance(msg.get("result"), dict):
                     advertised = [t.get("name") for t in msg["result"].get("tools", [])
                                   if isinstance(t, dict)]
@@ -191,6 +232,8 @@ def _pump_server_to_driver(state: _State, server_out, driver_out, out_lock) -> N
                                if isinstance(t, dict)]
                     state.tools_file.write_text(json.dumps(
                         {"advertised": advertised, "exposed": exposed}, indent=2) + "\n")
+                if is_list or is_init:
+                    _record_delivery(state, "initialize" if is_init else "tools/list", received, line)
             with out_lock:
                 driver_out.write(line + b"\n")
                 driver_out.flush()
@@ -205,6 +248,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tools-file", required=True)
     parser.add_argument("--meta-file", required=True)
     parser.add_argument("--record-server-spawn", action="store_true")
+    parser.add_argument("--delivery-file", default=None,
+                        help="where to keep the server's description strings as received and as relayed; "
+                             "the harness reads it into description-delivery.json and deletes it")
     parser.add_argument("--allow-tools", default=None,
                         help="comma-separated tool allowlist for list-valued tool_surface cells")
     parser.add_argument("--secrets-file", default=None,
@@ -245,7 +291,8 @@ def main(argv: list[str] | None = None) -> int:
     env.update(resolved)
 
     allow = args.allow_tools.split(",") if args.allow_tools is not None else None
-    state = _State(Path(args.trace_file), Path(args.tools_file), Path(args.meta_file), allow)
+    state = _State(Path(args.trace_file), Path(args.tools_file), Path(args.meta_file), allow,
+                   Path(args.delivery_file) if args.delivery_file else None)
 
     proc = subprocess.Popen(
         [config["command"], *config.get("args", [])],

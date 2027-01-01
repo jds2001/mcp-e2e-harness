@@ -134,6 +134,11 @@ class CodexDriver(Driver):
     required_env = (ENV_KEY,)
     supports_sessions = False
 
+    def wire_namespace(self, server_name: str) -> str:
+        """Codex 0.179.0 lists an MCP server as a deferred namespace, naming none of its
+        tools (measured 2027-01-01 against a local upstream)."""
+        return f"mcp__{server_name}"
+
     def write_driver_config(self, dest: Path, server_entries: dict[str, dict]) -> Path:
         """Create the isolated CODEX_HOME with a config.toml holding the MCP surface.
 

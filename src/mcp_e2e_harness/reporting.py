@@ -5,7 +5,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, checks, measurements
+from . import __version__, checks, description_delivery, measurements
 from .manifest import Manifest, load_manifest
 from .secrets import assert_clean, collect_scan_set
 
@@ -56,6 +56,14 @@ def finish_reports(run_dir: Path, record: dict, manifest: Manifest,
     manifest_path = run_dir / 'run-manifest.json'
     record['checks'] = None
     record['measurements'] = None
+    # From the rows alone, and outside the stages: an exception here is not a failure.
+    if record.get('dry_run'):
+        record['description_delivery'] = None
+    else:
+        try:
+            record['description_delivery'] = description_delivery.summarize_run(rows, list(record['cells']))
+        except Exception as exc:
+            record['description_delivery'] = {'error': description_delivery.error_record(exc)}
     write_json(manifest_path, record, scan)
     report = []
     for stage in ('checks', 'measurements'):
@@ -319,5 +327,7 @@ def rebuild(run_dir: Path, *, overwrite: bool = False, manifest_path: Path | Non
         else:
             notes[key] = 'No run-level checkpoint retained this fact; row evidence remains available.'
     finish_reports(run_dir, record, manifest, rows, log=log)
+    for line in description_delivery.finding_lines(record['description_delivery']):
+        log(line)
     log(f"rebuilt: {len(rows)} rows, {len(slots)} slots, {len(unmet)} unmet attempts; {run_dir}")
     return record

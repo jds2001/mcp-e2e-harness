@@ -12,6 +12,7 @@ Tests are organized by behavior. Add coverage to the relevant module rather than
 | `test_invocation_replacements.py` | Replacement eligibility, retained attempts, exhaustion, and budgets |
 | `test_crowding_state.py` | Recorded crowding state and precondition checks across drivers |
 | `test_reporting.py` | Reporting durability, row identity, recovery, and immutable evidence |
+| `test_description_delivery.py` | Served, relayed, and wire text of the server's descriptions and instructions: comparison, location, deferral, findings, and the no-leak rule |
 | `test_upstream_unavailable.py` | Upstream refusals, retry schedules, replacement, and recovery |
 
 The existing driver, runner, manifest, proxy, measurement, and other component modules continue to cover their respective components.

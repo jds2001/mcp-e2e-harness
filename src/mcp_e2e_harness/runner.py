@@ -20,6 +20,7 @@ the ancestor harness:
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -35,8 +36,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import __version__, crowding, distractor
-from .api_capture import ApiSurfaceRecorder, read_records, summarize, surface_mismatches
+from . import __version__, crowding, description_delivery, distractor
+from .api_capture import ApiSurfaceRecorder, is_count_tokens, read_records, summarize, surface_mismatches
 from .drivers import DRIVERS, Driver
 from .drivers.base import TurnContext
 from .manifest import Manifest
@@ -276,7 +277,7 @@ def _write_server_config(dest: Path, manifest: Manifest, cell: dict) -> Path:
 
 
 def _proxy_entry(server_config: Path, dest: Path, prefix: str, cell: dict,
-                 secrets_file: Path | None = None) -> dict:
+                 secrets_file: Path | None = None, delivery_dir: Path | None = None) -> dict:
     args = ["-m", "mcp_e2e_harness.proxy",
             "--server-config", str(server_config),
             "--trace-file", str(dest / f"{prefix}trace.jsonl"),
@@ -286,6 +287,8 @@ def _proxy_entry(server_config: Path, dest: Path, prefix: str, cell: dict,
         args += ["--allow-tools", ",".join(cell["tool_surface"])]
     if secrets_file is not None:
         args += ["--secrets-file", str(secrets_file)]
+    if delivery_dir is not None:
+        args += ["--delivery-file", str(delivery_dir / f"{prefix}relay.json")]
     return {"command": sys.executable, "args": args}
 
 
@@ -425,9 +428,60 @@ def _crowding_preturn(driver: Driver, ctx_base: dict, procedure: crowding.Crowdi
     return record
 
 
+def _read_relay(delivery_dir: Path, prefix: str) -> dict | None:
+    path = delivery_dir / f"{prefix}relay.json"
+    if not path.exists():
+        return None
+    relay = json.loads(path.read_text())
+    if relay["errors"]:
+        raise RuntimeError("the proxy could not record a server answer")
+    return relay
+
+
+def record_description_delivery(config: RunConfig, planned: Planned, driver: Driver, dest: Path,
+                                delivery_dir: Path, served: dict | None,
+                                recorder: ApiSurfaceRecorder | None, scan: list[str]) -> dict:
+    """Write the row's ``description-delivery.json``; return its ``meta.json`` summary.
+
+    Never raises and never touches an outcome (S22: a measurement, not a gate). A string
+    that holds configured secret material fails the scan like anything else would, and is
+    then recorded as an error without its text.
+    """
+    path = dest / description_delivery.FILE_NAME
+    strings = served if served and "tools" in served else None
+    server = config.manifest.server["name"]
+    try:
+        relay = _read_relay(delivery_dir, "")
+        preturn = _read_relay(delivery_dir, "crowding-")
+        # A crowded row whose scored turn never ran still has its pre-turn's requests.
+        source = relay or preturn
+        notes = []
+        if relay and preturn and relay["relayed"] != preturn["relayed"]:
+            notes.append("the crowding pre-turn's server process sent different strings; every request is "
+                         "compared with the scored turn's")
+        received = source["received"] if source else None
+        record = description_delivery.build_record(description_delivery.RowInputs(
+            server=server, driver=driver.id, surface=planned.cell["tool_surface"], served=strings,
+            received=received,
+            relayed=driver.relayed_surface(dest, source["relayed"] if source else None, strings, server),
+            bodies=[(seq, where, json.loads(body)) for seq, where, body in (recorder.bodies if recorder else [])],
+            unreadable=recorder.unrecorded_requests if recorder else 0,
+            wire_name=lambda tool: driver.wire_tool_name(server, tool),
+            namespace=driver.wire_namespace(server), skip_path=is_count_tokens,
+            naming_rule=driver.wire_tool_name("{server}", "{tool}"), notes=notes))
+        _write_scanned(path, json.dumps(record, indent=2) + "\n", scan)
+    except Exception as exc:
+        record = description_delivery.failed_record(strings, exc)
+        try:
+            _write_scanned(path, json.dumps(record, indent=2) + "\n", scan)
+        except Exception as write_error:
+            record = description_delivery.failed_record(None, write_error)
+    return description_delivery.summarize_row(record)
+
+
 def run_one(config: RunConfig, planned: Planned, driver_versions: dict[str, str],
             advertised_tools: list[str] | None = None,
-            repetition: int | None = None, attempt: int = 1) -> dict:
+            repetition: int | None = None, attempt: int = 1, served: dict | None = None) -> dict:
     manifest = config.manifest
     entry, cell_name, cell = planned.entry, planned.cell_name, planned.cell
     driver = config.drivers[cell["driver"]]
@@ -453,8 +507,13 @@ def run_one(config: RunConfig, planned: Planned, driver_versions: dict[str, str]
     if driver.sanitizes_mcp_env and not config.dry_run:
         secrets_file = _write_secrets_file(_server_env_spec(manifest, cell), config.run_dir)
 
+    # The proxy's record of the server's strings, folded into description-delivery.json
+    # below. Outside the run tree: the row keeps one file, not its working parts.
+    delivery_tmp = None if config.dry_run else tempfile.TemporaryDirectory(prefix="mcpe2e-delivery-")
+    delivery_dir = Path(delivery_tmp.name) if delivery_tmp else None
+
     entries = {manifest.server["name"]: _proxy_entry(server_config, dest, "", cell,
-                                                     secrets_file=secrets_file)}
+                                                     secrets_file=secrets_file, delivery_dir=delivery_dir)}
     if repetition is not None:
         entries[manifest.server["name"]]["args"].append("--record-server-spawn")
     extra_names: tuple[str, ...] = ()
@@ -476,7 +535,7 @@ def run_one(config: RunConfig, planned: Planned, driver_versions: dict[str, str]
     if driver.supports_api_capture and not config.dry_run:
         upstream = ((os.environ.get(driver.api_base_env) if driver.api_base_env else None)
                     or driver.api_default_upstream)
-        recorder = ApiSurfaceRecorder(dest / "api-surface.jsonl", upstream)
+        recorder = ApiSurfaceRecorder(dest / "api-surface.jsonl", upstream, keep_bodies=True)
         api_base_url = recorder.start()
 
     ctx_base = dict(model=cell["model"], knobs=cell["knobs"],
@@ -507,7 +566,8 @@ def run_one(config: RunConfig, planned: Planned, driver_versions: dict[str, str]
         session_id = str(uuid.uuid4())
         crowd_entries = dict(entries)
         crowd_entries[manifest.server["name"]] = _proxy_entry(server_config, dest, "crowding-", cell,
-                                                              secrets_file=secrets_file)
+                                                              secrets_file=secrets_file,
+                                                              delivery_dir=delivery_dir)
         crowd_config = driver.write_driver_config(dest, crowd_entries)
         # Both turns of a crowded invocation share one config file name per driver, so
         # give the pre-turn config its own path.
@@ -723,6 +783,12 @@ def run_one(config: RunConfig, planned: Planned, driver_versions: dict[str, str]
                 "zero-trace null final is BROKEN: exemption requires a loop row, a passed spawn check, "
                 "an exact wire surface on every request, and a completed 2xx final response with finish_reason")
 
+    delivery_summary = None
+    if delivery_tmp is not None:
+        delivery_summary = record_description_delivery(
+            config, planned, driver, dest, delivery_dir, served, recorder, scan)
+        delivery_tmp.cleanup()
+
     # Row measurements (30-checks.md, S14): mechanical values across a trace record
     # and this row's answer, recorded beside the row with the method's name and hash.
     # Never an outcome; nothing here reaches checks-report.json.
@@ -787,6 +853,9 @@ def run_one(config: RunConfig, planned: Planned, driver_versions: dict[str, str]
         # Wire-level observation of the tools array sent to the model (Q2's preferred
         # instrument); null when the driver does not support capture or on a dry run.
         "api_surface": api_surface,
+        # What text the model was given about the server (S22): lengths and results here,
+        # the strings in description-delivery.json. Never an outcome. Null on a dry run.
+        "description_delivery": delivery_summary,
         # Web-tool markers found in the driver's own event streams; non-empty means
         # the row's claims are not tool-attributable (instrument breach).
         "web_activity_suspected": web_activity,
@@ -931,7 +1000,8 @@ def write_cell_void(run_dir: Path, cell_name: str, reason: str) -> None:
 # ------------------------------------------- spawn liveness (ruling S8, from DR-1)
 
 def spawn_liveness_check(manifest: Manifest, cell: dict, dest_dir: Path,
-                         scan: list[str], tmp_base: Path | None = None) -> dict:
+                         scan: list[str], tmp_base: Path | None = None,
+                         served: dict | None = None) -> dict:
     """Fail-fast instrument liveness at spawn: is the SUT alive under cell conditions?
 
     Grounded in DR-1 (documentation/90-open-questions.md): the first real suite's
@@ -949,6 +1019,10 @@ def spawn_liveness_check(manifest: Manifest, cell: dict, dest_dir: Path,
     advertised tools, and -- for list-valued surfaces -- a surface tool the server
     does not advertise (the effective surface would be empty of it: the same
     dead-instrument shape).
+
+    ``served``, when given, is filled with the strings the server published about
+    itself (S22). It never affects the verdict: a failure leaves it empty, which the
+    rows then record as an error.
     """
     transport = manifest.server["transport"]
     resolved_env, _ = resolve_env_map(_server_env_spec(manifest, cell), where="spawn-check env")
@@ -973,6 +1047,10 @@ def spawn_liveness_check(manifest: Manifest, cell: dict, dest_dir: Path,
                                  "advertise; the cell's effective surface would be missing them")
         else:
             record.update(ok=True, reason=None)
+            if served is not None:
+                with contextlib.suppress(Exception):
+                    served.update(description_delivery.surface_strings(
+                        client.instructions, client.list_all_tools()))
     except MCPClientError as exc:
         record.update(ok=False, advertised_tools=None,
                       reason=f"the server failed at spawn: {exc}")
@@ -1535,6 +1613,7 @@ def run(config: RunConfig) -> RunResult:
         return config.budget_usd is not None and spend_run >= config.budget_usd
 
     advertised_by_cell: dict[str, list[str]] = {}
+    served_by_cell: dict[str, dict] = {}
     capped_cells: set[str] = set()
     for pass_number in range(1, repeat_count + 1):
         for cell_name in config.cells:
@@ -1554,7 +1633,8 @@ def run(config: RunConfig) -> RunResult:
             # with zero prompts spent, and the breach is surfaced live.
             if not config.dry_run and pass_number == 1:
                 check = spawn_liveness_check(manifest, cell, config.run_dir / cell_name,
-                                             scan, config.tmp_base)
+                                             scan, config.tmp_base,
+                                             served=served_by_cell.setdefault(cell_name, {}))
                 if check["ok"]:
                     advertised = list(check["advertised_tools"])
                     advertised_by_cell[cell_name] = advertised
@@ -1639,7 +1719,8 @@ def run(config: RunConfig) -> RunResult:
                     log(f"  -> {cell_name}/{entry['id']}{repeat_label}"
                         + ("  [outside cell groups]" if item.outside_cell_groups else ""))
                     meta = run_one(config, item, driver_versions, advertised_tools=advertised,
-                                   repetition=pass_number if config.repeats is not None else None, attempt=attempt)
+                                   repetition=pass_number if config.repeats is not None else None, attempt=attempt,
+                                   served=served_by_cell.get(cell_name))
                     results.append(meta)
                     path = meta_relative_path(config, meta).as_posix()
                     counts = invocation_counts[cell_name][entry["id"]]
@@ -1839,6 +1920,8 @@ def run(config: RunConfig) -> RunResult:
         log(f"consumer limits: {len(consumer_limits)}  (answerless consumer outcomes, S13 -- scored as a "
             f"failure to answer, NOT harness failures): "
             + ", ".join(f"{k} [{v}]" for k, v in consumer_limits.items()))
+    for line in description_delivery.finding_lines(run_manifest["description_delivery"]):
+        log(line)
     log(f"harness failures: {failures}  (these are NOT consumer results)")
     log("This harness does not score. Pass/fail against the pinned criteria in each "
         "meta.json is a human/spec-session judgment.")

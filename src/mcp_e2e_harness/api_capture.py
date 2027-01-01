@@ -23,6 +23,9 @@ the response never completed. Chat-completion lines also carry ``http_status``
 exchange, not response-body extractions, so they are not allowlist entries. Every line is therefore
 written when its response ends (``seq`` is still assigned at arrival). Never any
 other header (credentials ride there), never message content, never tool schemas.
+(Ruling S22's one exception -- the description strings of the server under test -- is
+not written here: with ``keep_bodies`` the parsed bodies stay in memory for
+``description_delivery``, which writes only matched server strings.)
 Body-less requests (GETs) are forwarded and not recorded.
 
 Response bodies are read only through ``RESPONSE_SCALAR_ALLOWLIST``: named scalar
@@ -197,6 +200,10 @@ def _allowlist_entry(path: str) -> str | None:
     return None
 
 
+def is_count_tokens(path: str) -> bool:
+    return _allowlist_entry(path) == "count_tokens"
+
+
 def _decode_body(body: bytes, content_encoding: str | None) -> bytes | None:
     """Undo the negotiated content-encoding; None when it cannot be undone.
 
@@ -272,7 +279,8 @@ _HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authoriz
 class ApiSurfaceRecorder:
     """A localhost HTTP server that records tool surfaces and forwards to ``upstream``."""
 
-    def __init__(self, record_file: Path, upstream: str, mark: dict | None = None):
+    def __init__(self, record_file: Path, upstream: str, mark: dict | None = None,
+                 *, keep_bodies: bool = False):
         self.record_file = record_file
         self.upstream = urlsplit(upstream)
         # Harness-configured stamps on every line this recorder writes -- e.g.
@@ -283,6 +291,8 @@ class ApiSurfaceRecorder:
         if self.upstream.scheme not in ("http", "https") or not self.upstream.netloc:
             raise ValueError(f"upstream must be an http(s) URL, got {upstream!r}")
         self._lock = threading.Lock()
+        # (seq, path, decoded body) per readable request, in memory only, never written.
+        self.bodies: list[tuple[int, str, bytes]] | None = [] if keep_bodies else None
         self._seq = 0
         self.unrecorded_requests = 0
         self.unrecorded_encodings: set[str] = set()
@@ -363,6 +373,8 @@ class ApiSurfaceRecorder:
             if payload is None:
                 self.unrecorded_requests += 1
                 self.unrecorded_encodings.add(content_encoding or "identity")
+            elif self.bodies is not None:
+                self.bodies.append((seq, path.split("?")[0], decoded))
         record = {
             "seq": seq,
             "at": datetime.now(timezone.utc).isoformat(),

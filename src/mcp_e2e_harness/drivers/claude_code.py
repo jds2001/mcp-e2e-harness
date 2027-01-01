@@ -24,6 +24,7 @@ own vocabulary.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from .base import Driver, DriverAttributionError, TurnContext, TurnSpec
@@ -44,6 +45,11 @@ class ClaudeCodeDriver(Driver):
     probe_model = "claude-haiku-4-5-20251001"
     api_base_env = "ANTHROPIC_BASE_URL"
     api_default_upstream = "https://api.anthropic.com"
+
+    def wire_tool_name(self, server_name: str, tool_name: str) -> str:
+        """Claude Code replaces characters a tool name may not hold with ``_`` (measured
+        2027-01-01, CLI 2.1.332: server ``desc.sut`` is on the wire as ``desc_sut``)."""
+        return "__".join(["mcp", *(re.sub(r"[^A-Za-z0-9_-]", "_", n) for n in (server_name, tool_name))])
 
     def write_driver_config(self, dest: Path, server_entries: dict[str, dict]) -> Path:
         config = {"mcpServers": server_entries}
