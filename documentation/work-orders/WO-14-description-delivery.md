@@ -56,4 +56,4 @@ Repairing anything found (Q14). Setting or varying the host's limit variables, o
 
 ## Status
 
-Issued 2027-01-01. Not started.
+**Accepted 2027-01-01, from the artifacts first and the report second** (`runs/2027-01-01-wo14/`, implementation commit 8a569ff, nothing under `documentation/`). Record in `10-harness.md` → "Description delivery"; method pinned in `40-instruments.md`. P1 falsified on the result (the host marks its cut: `differs`, common prefix 4,096 UTF-16 units, then `… [truncated]`) and held on the number; P2 and P3 held; P4 recorded (parameter descriptions whole; instructions relayed by the proxy and cut by the host). Item (e): deferral not reached under the default configuration, reported with the wire evidence, as the order allowed. Item (f): no live codex row; see Q16. What the loop finding leads to is S23, the maintainer's: nothing before the uscode-mcp tag, then a declared cell parameter. Follow-ups, none ordered: Q15 (the claude-code surface check), Q16 (codex 0.179.0).

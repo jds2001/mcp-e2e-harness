@@ -14,6 +14,7 @@ The registry of harness-owned instrument content the spec has pinned. A crowded 
 | method | content hash (SHA-256, over the normative method text as embedded) | pinned | status |
 |---|---|---|---|
 | `answer-coverage@1` | `211931382f74e072f2c2af8c77e678660f45efa4cd2082b8d9e25b2fd4be2d6a` | 2026-09-19 | **pinned** — WO-4; pin record below |
+| `description-delivery@1` | `c3ff52b4015472c2d6e191d7d046ff062f1719976b0e9ec6661772c03177151d` | 2027-01-01 | **pinned** — WO-14 (S22). The hash is over the "Comparison" and "Locating a string" paragraphs of `10-harness.md` → "Description delivery", joined by a newline; recomputed by the spec session from the spec file and matching all 12 acceptance artifacts. Not a row measurement in S14's sense — it reads the wire and the server, not the answer — listed here because it is pinned the same way |
 
 ## `answer-coverage@1` — reference vectors (2026-09-18, spec session)
 
